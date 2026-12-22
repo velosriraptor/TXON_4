@@ -10,7 +10,11 @@ from PIL import Image
 import pytest
 
 from config import ProviderStatus, resolve_gemini_aspect_ratio
-from modules.image_generator import ImageGenerationError, generate_image
+from modules.image_generator import (
+    ImageGenerationError,
+    generate_image,
+    parse_gemini_error,
+)
 from modules.image_processor import (
     ImageProcessingError,
     build_download_filename,
@@ -236,3 +240,143 @@ def test_gemini_image_missing_payload_raises_clean_error() -> None:
         with patch("google.genai.Client", return_value=mock_client):
             with pytest.raises(ImageGenerationError, match="did not return an image"):
                 generate_image("test prompt", "Anime")
+
+
+class _FakeClientError(Exception):
+    def __init__(self, code: int, status: str, message: str, details: dict) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.message = message
+        self.details = details
+
+
+def test_parse_gemini_zero_quota_error_disables_retry() -> None:
+    msg = (
+        "You exceeded your current quota.\n"
+        "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-3.1-flash-image\n"
+        "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 0, model: gemini-3.1-flash-image\n"
+        "Please retry in 18h16m4s."
+    )
+    exc = _FakeClientError(
+        429,
+        "RESOURCE_EXHAUSTED",
+        msg,
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": msg,
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                                "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                                "description": "Generate content requests per day limit exceeded on Free Tier.",
+                                "quotaDimensions": {"model": "gemini-3.1-flash-image"},
+                            },
+                            {
+                                "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_input_token_count",
+                                "quotaId": "GenerateContentInputTokensPerModelPerMinute-FreeTier",
+                                "description": "Generate content input tokens per minute limit exceeded on Free Tier.",
+                                "quotaDimensions": {"model": "gemini-3.1-flash-image"},
+                            },
+                        ],
+                    },
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "65764s"},
+                ],
+            }
+        },
+    )
+    info = parse_gemini_error(exc, "gemini-3.1-flash-image")
+    assert info.category == "zero_quota"
+    assert info.should_auto_retry is False
+    assert info.retry_seconds == 65764
+    assert info.retry_display == "18h 16m 4s"
+    assert len(info.violations) == 2
+    assert all(v.limit == 0 for v in info.violations)
+
+    # Confirm generate_image does NOT cycle fallback models or retry on zero quota.
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = exc
+    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            with pytest.raises(ImageGenerationError) as caught:
+                generate_image("alpine dawn", "Minimalist")
+    assert mock_client.models.generate_content.call_count == 1
+    assert caught.value.info is not None
+    assert caught.value.info.category == "zero_quota"
+
+
+def test_parse_gemini_rate_daily_and_billing_distinction() -> None:
+    rpm_exc = _FakeClientError(
+        429,
+        "RESOURCE_EXHAUSTED",
+        "* Quota exceeded for metric: generate_content_free_tier_requests, limit: 10\nPlease retry in 42s.",
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Rate limit exceeded",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaMetric": "generate_content_free_tier_requests",
+                                "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                                "description": "Requests per minute limit exceeded.",
+                            }
+                        ],
+                    },
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "42s"},
+                ],
+            }
+        },
+    )
+    rpm_info = parse_gemini_error(rpm_exc, "gemini-3.1-flash-image")
+    assert rpm_info.category == "rate_limit"
+    assert rpm_info.retry_seconds == 42
+    assert rpm_info.retry_display == "42s"
+    assert rpm_info.should_auto_retry is True
+
+    daily_exc = _FakeClientError(
+        429,
+        "RESOURCE_EXHAUSTED",
+        "* Quota exceeded for metric: generate_content_requests, limit: 50\nPlease retry in 10h0m0s.",
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Daily limit exceeded",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaMetric": "generate_content_requests",
+                                "quotaId": "GenerateRequestsPerDayPerProjectPerModel",
+                                "description": "Requests per day limit exceeded.",
+                            }
+                        ],
+                    },
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "36000s"},
+                ],
+            }
+        },
+    )
+    daily_info = parse_gemini_error(daily_exc, "gemini-3.1-flash-image")
+    assert daily_info.category == "daily_limit"
+    assert daily_info.should_auto_retry is False
+
+    billing_exc = _FakeClientError(
+        429,
+        "RESOURCE_EXHAUSTED",
+        "Quota exceeded because billing is not enabled on this project.",
+        {},
+    )
+    billing_info = parse_gemini_error(billing_exc, "gemini-3.1-flash-image")
+    assert billing_info.category == "billing"
+    assert billing_info.should_auto_retry is False

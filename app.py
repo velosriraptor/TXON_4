@@ -55,6 +55,7 @@ from ui.theme import (
     render_html_block,
     render_loading_panel,
     render_preview_details,
+    render_quota_error_card,
     render_section_header,
     render_step_heading,
     render_style_card,
@@ -94,6 +95,8 @@ def init_session_state() -> None:
         "enhanced_prompt_editor": "",
         "enhancement_meta": None,
         "current_item": None,
+        "last_image_error": None,
+        "retry_until_ts": None,
         "history": [],
         "favourites": set(),
         "gallery_filter": "All Creations",
@@ -354,7 +357,7 @@ def handle_generate_images(
             return
 
     generated_entries: list[dict[str, object]] = []
-    errors: list[str] = []
+    last_exc: ImageGenerationError | None = None
 
     for idx in range(num_images):
         label = (
@@ -380,7 +383,17 @@ def handle_generate_images(
                 provider=image_provider,
             )
         except ImageGenerationError as exc:
-            errors.append(str(exc))
+            last_exc = exc
+            # Preserve the user's enhanced prompt & never auto-retry on error.
+            st.session_state.last_image_error = exc.info
+            if (
+                exc.info is not None
+                and exc.info.category in ("rate_limit", "unavailable")
+                and exc.info.retry_seconds
+            ):
+                st.session_state.retry_until_ts = time.time() + int(exc.info.retry_seconds)
+            else:
+                st.session_state.retry_until_ts = None
             break
 
         item_id = uuid.uuid4().hex[:10]
@@ -413,31 +426,55 @@ def handle_generate_images(
             st.session_state.history.insert(0, entry)
         st.session_state.history = st.session_state.history[:MAX_HISTORY_ITEMS]
         st.session_state.current_item = generated_entries[-1]
-        if errors:
-            st.warning(f"Created {len(generated_entries)} image(s); next request paused: {errors[0]}")
-        else:
+        if last_exc is None:
+            st.session_state.last_image_error = None
+            st.session_state.retry_until_ts = None
             st.toast(f"Created {len(generated_entries)} artwork(s)!", icon="✨")
+        else:
+            st.warning(f"Created {len(generated_entries)} image(s); next request stopped due to quota/rate limit.")
         st.rerun()
         return
 
-    if errors:
-        st.error(f"Could not generate image: {errors[0]}")
+    if last_exc is not None:
+        if last_exc.info is not None:
+            rem = None
+            if st.session_state.retry_until_ts:
+                rem = max(0, int(st.session_state.retry_until_ts - time.time()))
+            with preview_slot.container():
+                render_quota_error_card(last_exc.info, remaining_seconds=rem)
+                if st.session_state.current_item is None:
+                    render_empty_preview()
+        else:
+            st.error(f"Could not generate image: {last_exc}")
 
 
 def render_result_showcase(
     jpeg_quality: int,
 ) -> tuple[st.delta_generator.DeltaGenerator, bool]:
-    """Render the generated artwork prominently beneath the workspace."""
+    """Render quota notice (if active) and generated artwork beneath the workspace."""
     preview_slot = st.empty()
     regenerate_requested = False
+
+    err_info = st.session_state.last_image_error
+    remaining_secs: int | None = None
+    if st.session_state.retry_until_ts is not None:
+        rem = int(st.session_state.retry_until_ts - time.time())
+        if rem > 0:
+            remaining_secs = rem
+        else:
+            st.session_state.retry_until_ts = None
 
     item = st.session_state.current_item
     if item is None:
         with preview_slot.container():
+            if err_info is not None:
+                render_quota_error_card(err_info, remaining_seconds=remaining_secs)
             render_empty_preview()
         return preview_slot, False
 
     with preview_slot.container():
+        if err_info is not None:
+            render_quota_error_card(err_info, remaining_seconds=remaining_secs)
         with st.container(border=True):
             img_col, detail_col = st.columns([1.35, 1], gap="large")
             with img_col:

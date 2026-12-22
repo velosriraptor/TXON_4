@@ -1056,6 +1056,167 @@ div[data-testid="stImage"] img {
     border-top: 1px solid rgba(169, 211, 245, 0.42);
 }
 
+/* =========================================================
+   QUOTA & RATE-LIMIT NOTIFICATION CARD
+   ========================================================= */
+.quota-notice-card {
+    border-radius: 22px;
+    padding: 1.25rem 1.4rem;
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.94) 0%, rgba(239, 247, 255, 0.92) 60%, rgba(229, 230, 250, 0.85) 100%);
+    border: 1.5px solid rgba(169, 211, 245, 0.82);
+    box-shadow: 0 12px 32px rgba(45, 72, 99, 0.10);
+    margin: 0.4rem 0 1rem 0;
+}
+
+.quota-notice-card.zero_quota,
+.quota-notice-card.billing {
+    border-color: rgba(209, 146, 168, 0.65);
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.96) 0%, rgba(253, 245, 248, 0.92) 55%, rgba(239, 247, 255, 0.9) 100%);
+}
+
+.quota-notice-card.rate_limit,
+.quota-notice-card.daily_limit,
+.quota-notice-card.unavailable {
+    border-color: rgba(111, 168, 214, 0.78);
+}
+
+.quota-notice-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 0.55rem;
+}
+
+.quota-badge-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.quota-cat-badge {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 0.24rem 0.66rem;
+    border-radius: 999px;
+    background: rgba(220, 238, 255, 0.92);
+    color: var(--ocean-deep);
+    border: 1px solid rgba(111, 168, 214, 0.4);
+}
+
+.quota-cat-badge.warn {
+    background: rgba(250, 230, 238, 0.95);
+    color: #8F3D5E;
+    border-color: rgba(209, 146, 168, 0.55);
+}
+
+.quota-countdown-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.36rem;
+    padding: 0.28rem 0.78rem;
+    border-radius: 999px;
+    background: #FFFFFF;
+    border: 1px solid rgba(111, 168, 214, 0.58);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--ink-strong);
+    box-shadow: 0 4px 12px rgba(45, 72, 99, 0.08);
+}
+
+.quota-title {
+    font-family: var(--font-display);
+    font-size: 1.2rem;
+    font-weight: 600;
+    color: var(--ink-strong);
+    margin: 0 0 0.28rem 0;
+}
+
+.quota-summary {
+    font-size: 0.9rem;
+    line-height: 1.54;
+    color: var(--slate-blue);
+    margin: 0 0 0.55rem 0;
+}
+
+.quota-guidance {
+    font-size: 0.84rem;
+    line-height: 1.5;
+    color: var(--slate-soft);
+    padding: 0.6rem 0.85rem;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.76);
+    border: 1px solid rgba(196, 224, 248, 0.72);
+    margin-bottom: 0.6rem;
+}
+
+.quota-metrics-list {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.34rem;
+    margin: 0.45rem 0 0.65rem 0;
+}
+
+.quota-metric-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    padding: 0.4rem 0.7rem;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.84);
+    border: 1px solid rgba(208, 227, 245, 0.78);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--ink-strong);
+}
+
+.quota-metric-limit {
+    padding: 0.12rem 0.48rem;
+    border-radius: 999px;
+    background: rgba(220, 238, 255, 0.85);
+    color: var(--ocean-deep);
+    font-weight: 600;
+}
+
+.quota-metric-limit.zero {
+    background: rgba(250, 230, 238, 0.96);
+    color: #8F3D5E;
+}
+
+.quota-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    margin-top: 0.35rem;
+}
+
+.quota-link-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    padding: 0.3rem 0.8rem;
+    border-radius: 999px;
+    background: #FFFFFF;
+    border: 1px solid rgba(139, 190, 232, 0.72);
+    color: var(--ocean-deep) !important;
+    text-decoration: none !important;
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+
+.quota-link-pill:hover {
+    border-color: var(--ocean-deep);
+    background: var(--ice-blue);
+}
+
 /* Reduced motion accessibility */
 @media (prefers-reduced-motion: reduce) {
     .lumora-hero-bg,
@@ -1632,3 +1793,129 @@ def render_history_card_meta(
         <div class="history-prompt-body">{html.escape(enhanced_prompt)}</div>
         """
     )
+
+
+def render_quota_error_card(info: object, remaining_seconds: int | None = None) -> None:
+    """Render a clean Alpine diagnostic card for Gemini quota & API errors.
+
+    Shows exact HTTP status, category badge, model name, extracted quota metrics,
+    actionable guidance, and a live ticking countdown for temporary rate limits.
+    Never displays a raw traceback.
+    """
+    category = str(getattr(info, "category", "unknown"))
+    title = str(getattr(info, "title", "Image Generation Error"))
+    summary = str(getattr(info, "summary", "Could not generate image."))
+    guidance = str(getattr(info, "guidance", "Your enhanced prompt has been preserved."))
+    model = str(getattr(info, "model", "gemini-3.1-flash-image"))
+    http_code = getattr(info, "http_code", None)
+    status = getattr(info, "status", None)
+    retry_display = getattr(info, "retry_display", None)
+    violations = getattr(info, "violations", ()) or ()
+    help_url = str(getattr(info, "help_url", "https://aistudio.google.com/docs/rate-limits"))
+    usage_url = str(getattr(info, "usage_url", "https://aistudio.google.com/rate-limit"))
+
+    badge_labels = {
+        "zero_quota": "ZERO QUOTA",
+        "billing": "BILLING REQUIRED",
+        "daily_limit": "DAILY LIMIT",
+        "rate_limit": "RATE LIMIT",
+        "auth": "AUTH ERROR",
+        "safety": "SAFETY FILTER",
+        "bad_request": "INVALID REQUEST",
+        "unavailable": "TEMPORARILY BUSY",
+        "not_found": "MODEL UNAVAILABLE",
+    }
+    badge_text = badge_labels.get(category, "API NOTICE")
+    warn_cls = " warn" if category in ("zero_quota", "billing", "auth") else ""
+
+    meta_badges = [f'<span class="quota-cat-badge{warn_cls}">{html.escape(badge_text)}</span>']
+    if http_code:
+        code_txt = f"HTTP {http_code}" + (f" · {status}" if status else "")
+        meta_badges.append(f'<span class="status-pill">{html.escape(code_txt)}</span>')
+    meta_badges.append(f'<span class="status-pill lavender">{html.escape(model)}</span>')
+
+    # Countdown / retry badge
+    countdown_html = ""
+    show_live_timer = category in ("rate_limit", "unavailable") and remaining_seconds is not None and remaining_seconds > 0
+    if show_live_timer:
+        secs = int(remaining_seconds)
+        countdown_html = (
+            f'<span class="quota-countdown-pill" id="lumora-retry-countdown" data-seconds="{secs}">'
+            f'Retry in {secs}s</span>'
+        )
+    elif retry_display:
+        label = "Resets in" if category in ("daily_limit", "zero_quota") else "Retry after"
+        countdown_html = f'<span class="quota-countdown-pill">{label} {html.escape(retry_display)}</span>'
+
+    # Quota metrics rows
+    metrics_html = ""
+    if violations:
+        rows: list[str] = []
+        for v in violations[:4]:
+            v_metric = html.escape(str(getattr(v, "quota_id", None) or getattr(v, "metric", "unknown")))
+            v_full_metric = html.escape(str(getattr(v, "metric", "")))
+            v_limit = getattr(v, "limit", None)
+            if v_limit is not None:
+                lim_cls = " zero" if v_limit == 0 else ""
+                lim_badge = f'<span class="quota-metric-limit{lim_cls}">limit: {v_limit}</span>'
+            else:
+                lim_badge = ""
+            label_title = f' title="{v_full_metric}"' if v_full_metric else ""
+            rows.append(f'<div class="quota-metric-row"{label_title}><span>{v_metric}</span>{lim_badge}</div>')
+        metrics_html = f'<div class="quota-metrics-list">{"".join(rows)}</div>'
+
+    auto_retry_note = (
+        '<span class="status-pill">Auto-retry disabled (zero quota)</span>'
+        if category == "zero_quota"
+        else ""
+    )
+
+    render_html_block(
+        f"""
+        <div class="quota-notice-card {html.escape(category)}" role="alert" aria-live="polite">
+            <div class="quota-notice-top">
+                <div class="quota-badge-group">{"".join(meta_badges)}{auto_retry_note}</div>
+                {countdown_html}
+            </div>
+            <h3 class="quota-title">{html.escape(title)}</h3>
+            <p class="quota-summary">{html.escape(summary)}</p>
+            {metrics_html}
+            <div class="quota-guidance">{html.escape(guidance)}</div>
+            <div class="quota-links">
+                <a class="quota-link-pill" href="{html.escape(usage_url)}" target="_blank" rel="noopener noreferrer">View Usage &amp; Quotas ↗</a>
+                <a class="quota-link-pill" href="{html.escape(help_url)}" target="_blank" rel="noopener noreferrer">Rate-Limit Docs ↗</a>
+            </div>
+        </div>
+        """
+    )
+
+    if show_live_timer:
+        st.html(
+            compact_html(
+                """
+                <script>
+                (function () {
+                    const el = document.getElementById('lumora-retry-countdown');
+                    if (!el || el.dataset.ticking === '1') return;
+                    el.dataset.ticking = '1';
+                    let rem = parseInt(el.getAttribute('data-seconds') || '0', 10);
+                    function fmt(s) {
+                        const m = Math.floor(s / 60);
+                        const r = s % 60;
+                        return m > 0 ? (m + 'm ' + r + 's') : (r + 's');
+                    }
+                    const timer = window.setInterval(() => {
+                        rem -= 1;
+                        if (rem <= 0) {
+                            el.textContent = 'Ready to retry';
+                            window.clearInterval(timer);
+                        } else {
+                            el.textContent = 'Retry in ' + fmt(rem);
+                        }
+                    }, 1000);
+                })();
+                </script>
+                """
+            ),
+            unsafe_allow_javascript=True,
+        )
