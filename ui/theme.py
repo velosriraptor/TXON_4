@@ -1451,9 +1451,9 @@ def render_active_summary(
 ) -> None:
     """Show the currently selected style and key settings beside Generate."""
     short_engine = (
-        "Cloudflare FLUX.1"
-        if "Cloudflare" in image_provider
-        else ("Hugging Face FLUX.1" if "Hugging Face" in image_provider else image_provider)
+        "Gemini 3.1 Flash"
+        if "gemini" in image_provider.lower()
+        else image_provider
     )
     count_label = "1 image" if num_images == 1 else f"{num_images} images"
     render_html_block(

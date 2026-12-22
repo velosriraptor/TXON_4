@@ -1,15 +1,16 @@
-"""Unit tests for ARTISTRY AI core modules."""
+"""Unit tests for LUMORA AI core modules (Gemini-only architecture)."""
 
 from __future__ import annotations
 
 import base64
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from PIL import Image
 import pytest
 
-from config import ProviderStatus
-
+from config import ProviderStatus, resolve_gemini_aspect_ratio
+from modules.image_generator import ImageGenerationError, generate_image
 from modules.image_processor import (
     ImageProcessingError,
     build_download_filename,
@@ -20,7 +21,6 @@ from modules.image_processor import (
     load_image_from_bytes,
     make_thumbnail,
 )
-from modules.image_generator import ImageGenerationError, generate_image
 from modules.prompt_enhancer import (
     PromptEnhancementError,
     _clean_prompt_text,
@@ -31,11 +31,23 @@ from modules.styles import STYLE_NAMES, VISUAL_STYLES, get_style
 
 def _make_sample_bytes(mode: str = "RGB", fmt: str = "PNG", size: tuple[int, int] = (256, 192)) -> bytes:
     """Create a real in-memory test image for Pillow conversion tests."""
-    color = (120, 90, 220, 180) if mode == "RGBA" else (120, 90, 220)
+    color = (120, 170, 220, 180) if mode == "RGBA" else (120, 170, 220)
     img = Image.new(mode, size, color=color)
     buf = BytesIO()
     img.save(buf, format=fmt)
     return buf.getvalue()
+
+
+def _fake_status(gemini_key: str | None = "test-gemini-key") -> ProviderStatus:
+    return ProviderStatus(gemini_key=gemini_key)
+
+
+def _fake_gemini_image_response(raw_bytes: bytes, mime_type: str = "image/png") -> SimpleNamespace:
+    part = SimpleNamespace(
+        inline_data=SimpleNamespace(mime_type=mime_type, data=raw_bytes),
+        text=None,
+    )
+    return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
 
 
 def test_all_required_styles_present() -> None:
@@ -131,90 +143,96 @@ def test_data_uri_and_bundled_assets() -> None:
         assert thumb_uri is not None, f"Missing thumbnail for {style.name}"
 
 
-def _fake_provider_status(account_id: str | None = "acct_123", token: str | None = "tok_abc") -> ProviderStatus:
-    return ProviderStatus(
-        gemini_key=None,
-        openai_key=None,
-        groq_key=None,
-        pollinations_key=None,
-        cloudflare_account_id=account_id,
-        cloudflare_api_token=token,
-        hf_token=None,
+def test_aspect_ratio_mapping_for_gemini() -> None:
+    assert resolve_gemini_aspect_ratio(1024, 1024) == "1:1"
+    assert resolve_gemini_aspect_ratio(1280, 720) == "16:9"
+    assert resolve_gemini_aspect_ratio(896, 1120) == "4:5"
+    assert resolve_gemini_aspect_ratio(1152, 768) == "3:2"
+    assert resolve_gemini_aspect_ratio(512, 512) == "1:1"
+
+
+def test_missing_gemini_key_raises_clean_errors() -> None:
+    with patch("modules.prompt_enhancer.get_provider_status", return_value=_fake_status(None)):
+        with pytest.raises(PromptEnhancementError, match="GEMINI_API_KEY"):
+            enhance_prompt("misty alpine lake", "Minimalist")
+
+    with patch("modules.image_generator.get_provider_status", return_value=_fake_status(None)):
+        with pytest.raises(ImageGenerationError, match="GEMINI_API_KEY"):
+            generate_image("misty alpine lake", "Minimalist")
+
+
+def test_gemini_prompt_enhancer_success_and_quota_error() -> None:
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        text='"Sunlit glass conservatory floating over pale alpine clouds at dawn."'
     )
 
+    with patch("modules.prompt_enhancer.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            result = enhance_prompt("floating conservatory", "Fantasy")
 
-def test_cloudflare_missing_credentials_raises_without_pollinations_fallback() -> None:
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_provider_status(None, None)):
-        with patch("modules.image_generator.requests.get") as mock_get:
-            with pytest.raises(ImageGenerationError, match="CLOUDFLARE_ACCOUNT_ID"):
-                generate_image("snowy alpine peaks", "Minimalist")
-            mock_get.assert_not_called()
+    assert result.provider_used == "Google Gemini"
+    assert result.model_used == "gemini-3.5-flash-lite"
+    assert result.enhanced_prompt == "Sunlit glass conservatory floating over pale alpine clouds at dawn."
+
+    mock_client.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED quota")
+    with patch("modules.prompt_enhancer.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            with pytest.raises(PromptEnhancementError, match="quota|usage limit"):
+                enhance_prompt("floating conservatory", "Fantasy")
 
 
-def test_cloudflare_flux_base64_json_decodes_with_pillow() -> None:
-    sample_png = _make_sample_bytes("RGB", "JPEG", (512, 512))
-    b64 = base64.b64encode(sample_png).decode("ascii")
+def test_gemini_image_generation_decodes_with_pillow_and_exports() -> None:
+    sample_png = _make_sample_bytes("RGB", "PNG", (640, 640))
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _fake_gemini_image_response(sample_png, "image/png")
 
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.headers = {"content-type": "application/json"}
-    mock_resp.json.return_value = {"success": True, "errors": [], "result": {"image": b64}}
+    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            res = generate_image("snowy alpine ridge", "Cinematic", width=512, height=512, seed=42)
 
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_provider_status()):
-        with patch("modules.image_generator.requests.post", return_value=mock_resp) as mock_post:
-            result = generate_image("misty alpine peak", "Cinematic", seed=99, steps=4)
-
-    assert mock_post.called
-    called_url = mock_post.call_args.args[0]
-    assert "api.cloudflare.com/client/v4/accounts/acct_123/ai/run/@cf/black-forest-labs/flux-1-schnell" in called_url
-    assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer tok_abc"
-    assert mock_post.call_args.kwargs["json"] == {"prompt": "misty alpine peak", "steps": 4, "seed": 99}
-    assert result.width == 512 and result.height == 512
-    assert result.provider_used == "Cloudflare Workers AI (FLUX.1-schnell)"
-    assert result.model_used == "@cf/black-forest-labs/flux-1-schnell"
-
-    # Confirm PNG & JPEG downloads work on decoded Pillow image.
-    png_bytes, _, _ = image_to_bytes(result.image, fmt="PNG")
-    jpg_bytes, _, _ = image_to_bytes(result.image, fmt="JPEG", jpeg_quality=90)
+    assert res.provider_used == "Google Gemini"
+    assert res.model_used == "gemini-3.1-flash-image"
+    assert res.width == 512 and res.height == 512
+    png_bytes, _, _ = image_to_bytes(res.image, fmt="PNG")
+    jpg_bytes, _, _ = image_to_bytes(res.image, fmt="JPEG", jpeg_quality=92)
     assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
     assert jpg_bytes[:3] == b"\xff\xd8\xff"
 
 
-def test_cloudflare_quota_and_auth_errors_handled() -> None:
-    quota_resp = MagicMock()
-    quota_resp.status_code = 429
-    quota_resp.headers = {"content-type": "application/json"}
-    quota_resp.json.return_value = {
-        "success": False,
-        "errors": [{"code": 3036, "message": "You have exceeded the daily free allocation of neurons."}],
-    }
+def test_gemini_image_base64_and_404_fallback_and_quota_error() -> None:
+    sample_jpg = _make_sample_bytes("RGB", "JPEG", (1024, 1024))
+    b64_str = base64.b64encode(sample_jpg).decode("ascii")
+    b64_resp = _fake_gemini_image_response(b64_str, "image/jpeg")  # type: ignore[arg-type]
 
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_provider_status()):
-        with patch("modules.image_generator.requests.post", return_value=quota_resp):
-            with pytest.raises(ImageGenerationError, match="quota"):
-                generate_image("alpine dawn", "Photorealistic")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = [
+        RuntimeError("404 NOT_FOUND model unavailable"),
+        b64_resp,
+    ]
 
-    auth_resp = MagicMock()
-    auth_resp.status_code = 401
-    auth_resp.headers = {"content-type": "application/json"}
-    auth_resp.json.return_value = {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}]}
+    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            res = generate_image("glacier valley", "Photorealistic", width=1024, height=1024)
 
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_provider_status()):
-        with patch("modules.image_generator.requests.post", return_value=auth_resp):
-            with pytest.raises(ImageGenerationError, match="401"):
-                generate_image("alpine dawn", "Photorealistic")
+    assert res.model_used == "gemini-3.1-flash-lite-image"
+    assert res.width == 1024 and res.height == 1024
+
+    mock_client.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            with pytest.raises(ImageGenerationError, match="quota|usage limit"):
+                generate_image("glacier valley", "Photorealistic")
 
 
-def test_cloudflare_success_false_payload_raises_error() -> None:
-    fail_resp = MagicMock()
-    fail_resp.status_code = 200
-    fail_resp.headers = {"content-type": "application/json"}
-    fail_resp.json.return_value = {
-        "success": False,
-        "errors": [{"code": 3040, "message": "Capacity temporarily exceeded"}],
-    }
+def test_gemini_image_missing_payload_raises_clean_error() -> None:
+    empty_resp = SimpleNamespace(
+        candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=None, text="Unable to render.")]))]
+    )
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = empty_resp
 
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_provider_status()):
-        with patch("modules.image_generator.requests.post", return_value=fail_resp):
-            with pytest.raises(ImageGenerationError, match="Capacity temporarily exceeded"):
-                generate_image("alpine dawn", "Fantasy")
+    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
+        with patch("google.genai.Client", return_value=mock_client):
+            with pytest.raises(ImageGenerationError, match="did not return an image"):
+                generate_image("test prompt", "Anime")

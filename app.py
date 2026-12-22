@@ -228,7 +228,7 @@ def render_creative_settings_panel() -> None:
                 options=[1, 2],
                 index=[1, 2].index(int(st.session_state.num_images)),
                 key="ctrl_num_images",
-                help="Sequential renders using distinct seeds via Cloudflare Workers AI (FLUX.1-schnell).",
+                help="Sequential renders using Google Gemini's native image-generation model.",
             )
         )
     with c3:
@@ -284,10 +284,8 @@ def render_creative_settings_panel() -> None:
                 )
             )
         st.caption(
-            "Image generation uses **Cloudflare Workers AI (FLUX.1-schnell)**. Add "
-            "`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to `.env` or Streamlit "
-            "secrets. Prompt enhancement supports `GEMINI_API_KEY`, `OPENAI_API_KEY`, "
-            "`GROQ_API_KEY`, and `HF_TOKEN` (optional Hugging Face image backend)."
+            "Both prompt enhancement and image generation use **Google Gemini** (`google-genai`). "
+            "Set only `GEMINI_API_KEY` in `.env` or `.streamlit/secrets.toml`."
         )
 
 
@@ -689,8 +687,8 @@ def main() -> None:
     llm_provider, image_provider, width, height, seed_value, jpeg_quality, num_images = (
         resolve_settings()
     )
-    cf_ready = get_provider_status().cloudflare_configured
-    access_mode = "FLUX.1" if cf_ready else "Setup"
+    gemini_ready = get_provider_status().gemini_configured
+    access_mode = "Gemini" if gemini_ready else "Setup"
 
     # 1. Complete, immersive full-screen Alpine mountain front page.
     render_hero(active_mode=access_mode, hero_data_uri=get_hero_uri())

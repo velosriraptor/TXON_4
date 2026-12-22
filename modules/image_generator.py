@@ -1,12 +1,9 @@
-"""Text-to-image generation module for LUMORA AI.
+"""Native Google Gemini image-generation module for LUMORA AI.
 
-Uses **Cloudflare Workers AI** (``@cf/black-forest-labs/flux-1-schnell``) via
-Python ``requests`` as the primary image-generation backend, authenticated
-with ``CLOUDFLARE_ACCOUNT_ID`` and ``CLOUDFLARE_API_TOKEN`` from Streamlit
-secrets or environment variables. Optionally supports Hugging Face Inference
-API (``FLUX.1-schnell``) when ``HF_TOKEN`` is configured.
-
-Pollinations AI is intentionally NOT used for image generation or fallback.
+Uses the official ``google-genai`` Python SDK and ``GEMINI_API_KEY`` with
+``gemini-3.1-flash-image`` (falling back to ``gemini-3.1-flash-lite-image`` or
+``gemini-2.5-flash-image`` only if a model returns HTTP 404 / NOT_FOUND).
+No third-party image providers or fallbacks are used.
 """
 
 from __future__ import annotations
@@ -16,18 +13,13 @@ import binascii
 from dataclasses import dataclass
 import random
 import time
-import requests
 from PIL import Image
 
 from config import (
-    CLOUDFLARE_API_BASE_URL,
-    DEFAULT_CLOUDFLARE_IMAGE_MODEL,
-    DEFAULT_CLOUDFLARE_STEPS,
-    DEFAULT_HF_IMAGE_MODEL,
-    HUGGINGFACE_ROUTER_URL,
-    IMAGE_API_TIMEOUT,
-    IMAGE_MAX_RETRIES,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    GEMINI_IMAGE_FALLBACK_MODELS,
     get_provider_status,
+    resolve_gemini_aspect_ratio,
 )
 from modules.image_processor import ImageProcessingError, load_image_from_bytes
 
@@ -35,7 +27,7 @@ __all__ = ["GenerationResult", "ImageGenerationError", "generate_image"]
 
 
 class ImageGenerationError(Exception):
-    """Raised when an image-generation API request fails."""
+    """Raised when Google Gemini fails to generate an image."""
 
 
 @dataclass(frozen=True)
@@ -53,256 +45,82 @@ class GenerationResult:
     elapsed_seconds: float
 
 
-def _parse_cloudflare_error(response: requests.Response) -> tuple[str, int | None]:
-    """Extract a readable message and optional numeric error code from Cloudflare JSON."""
-    try:
-        data = response.json()
-    except ValueError:
-        text = response.text.strip()[:240]
-        return text or f"HTTP {response.status_code}", None
+def _format_gemini_image_error(exc: Exception) -> str:
+    """Map Gemini SDK errors into clear, actionable user-facing messages."""
+    err_str = str(exc)
+    upper = err_str.upper()
 
-    if isinstance(data, dict):
-        errors = data.get("errors")
-        if isinstance(errors, list) and errors:
-            first = errors[0]
-            if isinstance(first, dict):
-                code = first.get("code")
-                msg = str(first.get("message") or "").strip()
-                if msg:
-                    return msg, code if isinstance(code, int) else None
-        msg = str(data.get("message") or "").strip()
-        if msg:
-            return msg, None
-    return f"HTTP {response.status_code}", None
-
-
-def _is_quota_error(status_code: int, message: str, error_code: int | None) -> bool:
-    """Identify Cloudflare rate-limit or daily neuron quota exhaustion."""
-    lowered = message.lower()
-    if status_code == 429:
-        return True
-    if error_code in (4006, 3036, 7000, 10000):
-        # 3036: daily free allocation / neuron quota exceeded on Workers AI
-        if error_code == 3036 or "quota" in lowered or "limit" in lowered:
-            return True
-    return any(
-        token in lowered
-        for token in (
-            "daily free allocation",
-            "quota exceeded",
-            "rate limit",
-            "neurons",
-            "allocation",
-            "too many requests",
+    if "429" in err_str or "RESOURCE_EXHAUSTED" in upper or "QUOTA" in upper:
+        return (
+            "Google Gemini image quota or usage limit exceeded (HTTP 429). "
+            "Check your Google AI Studio plan, rate limits, and billing status — "
+            "native Gemini image generation requires available image quota on your API key."
         )
-    )
-
-
-def _decode_cloudflare_image(response: requests.Response) -> Image.Image:
-    """Decode Cloudflare Workers AI FLUX JSON base64 payload (or binary image) with Pillow."""
-    content_type = response.headers.get("content-type", "").lower()
-
-    # Some Workers AI deployments may return binary image bytes directly.
-    if content_type.startswith("image/"):
-        return load_image_from_bytes(response.content)
-
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise ImageGenerationError(
-            "Cloudflare Workers AI returned an unreadable non-JSON response."
-        ) from exc
-
-    if not isinstance(data, dict):
-        raise ImageGenerationError(
-            "Cloudflare Workers AI returned an unexpected response payload."
+    if "401" in err_str or "403" in err_str or "PERMISSION_DENIED" in upper or "API_KEY_INVALID" in upper:
+        return (
+            "Google Gemini rejected your API key or permissions (HTTP 401/403). "
+            "Verify `GEMINI_API_KEY` in `.env` or `.streamlit/secrets.toml`."
         )
-
-    if data.get("success") is False:
-        err_msg, err_code = _parse_cloudflare_error(response)
-        if _is_quota_error(response.status_code, err_msg, err_code):
-            raise ImageGenerationError(
-                f"Cloudflare Workers AI quota or rate limit reached: {err_msg}. "
-                "Wait for your daily free neuron allocation to reset or check your Cloudflare billing plan."
-            )
-        raise ImageGenerationError(f"Cloudflare Workers AI error: {err_msg}")
-
-    result = data.get("result")
-    b64_image = result.get("image") if isinstance(result, dict) else None
-    if not b64_image or not isinstance(b64_image, str):
-        raise ImageGenerationError(
-            "Cloudflare Workers AI response did not include an image payload (`result.image`)."
+    if "SAFETY" in upper or "BLOCKED" in upper or "PROHIBITED" in upper:
+        return (
+            "Google Gemini could not generate this image due to safety policies. "
+            "Please adjust your prompt and try again."
         )
+    if "400" in err_str or "INVALID_ARGUMENT" in upper:
+        return f"Google Gemini rejected the request (HTTP 400): {err_str[:240]}"
+    if "503" in err_str or "UNAVAILABLE" in upper:
+        return (
+            "Google Gemini image service is temporarily busy (HTTP 503). "
+            "Please wait a moment and try again."
+        )
+    if "404" in err_str or "NOT_FOUND" in upper:
+        return (
+            "The requested Gemini image model is unavailable for this API key (HTTP 404)."
+        )
+    return f"Google Gemini image generation error: {err_str[:280]}"
 
-    # Strip optional data URI prefix if present.
-    if "," in b64_image and b64_image.lstrip().startswith("data:"):
-        b64_image = b64_image.split(",", 1)[1]
 
-    try:
-        raw_bytes = base64.b64decode(b64_image, validate=False)
-    except (binascii.Error, ValueError) as exc:
-        raise ImageGenerationError(
-            "Failed to decode the Base64 image returned by Cloudflare Workers AI."
-        ) from exc
-
-    return load_image_from_bytes(raw_bytes)
-
-
-def _generate_with_cloudflare(
-    prompt: str,
-    seed: int,
-    account_id: str,
-    api_token: str,
-    steps: int = DEFAULT_CLOUDFLARE_STEPS,
-    model: str = DEFAULT_CLOUDFLARE_IMAGE_MODEL,
-) -> tuple[Image.Image, str]:
-    """Generate an image using Cloudflare Workers AI FLUX.1-schnell via REST."""
-    url = f"{CLOUDFLARE_API_BASE_URL}/{account_id}/ai/run/{model}"
-    headers = {
-        "Authorization": f"Bearer {api_token}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, object] = {
-        "prompt": prompt[:2048],
-        "steps": max(1, min(8, int(steps))),
-        "seed": int(seed),
-    }
-
-    last_error = "Unknown Cloudflare Workers AI error."
-
-    for attempt in range(IMAGE_MAX_RETRIES + 1):
-        try:
-            response = requests.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=IMAGE_API_TIMEOUT,
-            )
-        except requests.Timeout:
-            last_error = (
-                "Cloudflare Workers AI request timed out. Please try again in a moment."
-            )
-            if attempt < IMAGE_MAX_RETRIES:
-                time.sleep(1.5 * (attempt + 1))
+def _extract_image_bytes(response: object) -> bytes | None:
+    """Extract raw image bytes from a ``google-genai`` generate_content response."""
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            inline_data = getattr(part, "inline_data", None)
+            if inline_data is None:
                 continue
-            break
-        except requests.RequestException as exc:
-            last_error = f"Network error while contacting Cloudflare Workers AI: {exc}"
-            if attempt < IMAGE_MAX_RETRIES:
-                time.sleep(1.5)
+            mime_type = str(getattr(inline_data, "mime_type", "") or "").lower()
+            if mime_type and not mime_type.startswith("image/"):
                 continue
-            break
-
-        if response.status_code == 200:
-            try:
-                image = _decode_cloudflare_image(response)
-                return image, model
-            except ImageProcessingError as exc:
-                raise ImageGenerationError(str(exc)) from exc
-
-        err_msg, err_code = _parse_cloudflare_error(response)
-
-        if response.status_code == 401:
-            raise ImageGenerationError(
-                "Cloudflare authentication failed (HTTP 401). "
-                "Verify your CLOUDFLARE_API_TOKEN in `.env` or `.streamlit/secrets.toml`."
-            )
-        if response.status_code == 403:
-            raise ImageGenerationError(
-                "Cloudflare rejected access (HTTP 403). Ensure your CLOUDFLARE_ACCOUNT_ID is "
-                "correct and your API token has Workers AI permissions."
-            )
-        if _is_quota_error(response.status_code, err_msg, err_code):
-            raise ImageGenerationError(
-                f"Cloudflare Workers AI quota or rate limit exceeded (HTTP {response.status_code}): "
-                f"{err_msg}. Check your daily neuron allocation or upgrade your Cloudflare plan."
-            )
-        if response.status_code == 400:
-            raise ImageGenerationError(
-                f"Cloudflare Workers AI rejected the request (HTTP 400): {err_msg}"
-            )
-        if response.status_code in (500, 502, 503, 504):
-            last_error = (
-                f"Cloudflare Workers AI is temporarily unavailable (HTTP {response.status_code}): "
-                f"{err_msg}. Please try again shortly."
-            )
-            if attempt < IMAGE_MAX_RETRIES:
-                time.sleep(2.0 * (attempt + 1))
+            data = getattr(inline_data, "data", None)
+            if not data:
                 continue
-            break
+            if isinstance(data, (bytes, bytearray)):
+                return bytes(data)
+            if isinstance(data, str):
+                payload = data.split(",", 1)[1] if data.lstrip().startswith("data:") and "," in data else data
+                try:
+                    return base64.b64decode(payload, validate=False)
+                except (binascii.Error, ValueError) as exc:
+                    raise ImageGenerationError(
+                        "Failed to decode Base64 image data returned by Google Gemini."
+                    ) from exc
+    return None
 
-        raise ImageGenerationError(
-            f"Cloudflare Workers AI returned HTTP {response.status_code}: {err_msg}"
-        )
 
-    raise ImageGenerationError(last_error)
-
-
-def _generate_with_huggingface(
-    prompt: str,
-    width: int,
-    height: int,
-    seed: int,
-    hf_token: str,
-) -> tuple[Image.Image, str]:
-    """Optional Hugging Face Inference API (FLUX.1-schnell) image generator."""
-    url = f"{HUGGINGFACE_ROUTER_URL}/{DEFAULT_HF_IMAGE_MODEL}"
-    headers = {
-        "Authorization": f"Bearer {hf_token}",
-        "Accept": "image/png",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "inputs": prompt,
-        "parameters": {
-            "width": width,
-            "height": height,
-            "seed": seed,
-        },
-    }
-
-    try:
-        response = requests.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=IMAGE_API_TIMEOUT,
-        )
-    except requests.Timeout as exc:
-        raise ImageGenerationError(
-            "Hugging Face image generation timed out. Please try again."
-        ) from exc
-    except requests.RequestException as exc:
-        raise ImageGenerationError(
-            f"Network error while contacting Hugging Face: {exc}"
-        ) from exc
-
-    if response.status_code == 401:
-        raise ImageGenerationError(
-            "Hugging Face rejected the API token (HTTP 401). "
-            "Check your HF_TOKEN in .env or Streamlit secrets."
-        )
-    if response.status_code == 503:
-        raise ImageGenerationError(
-            "The Hugging Face model is warming up (HTTP 503). "
-            "Please wait 15–20 seconds and retry."
-        )
-    if response.status_code == 429:
-        raise ImageGenerationError(
-            "Hugging Face rate limit reached (HTTP 429). Please retry shortly."
-        )
-    if response.status_code >= 400:
-        detail = response.text[:220].strip()
-        raise ImageGenerationError(
-            f"Hugging Face API returned HTTP {response.status_code}. {detail}"
-        )
-
-    try:
-        image = load_image_from_bytes(response.content)
-    except ImageProcessingError as exc:
-        raise ImageGenerationError(str(exc)) from exc
-
-    return image, DEFAULT_HF_IMAGE_MODEL
+def _extract_text_feedback(response: object) -> str:
+    """Pull any explanatory text returned when Gemini declines to emit an image."""
+    texts: list[str] = []
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            text = getattr(part, "text", None)
+            if text:
+                texts.append(str(text).strip())
+    return " ".join(texts).strip()[:240]
 
 
 def generate_image(
@@ -312,25 +130,23 @@ def generate_image(
     height: int = 1024,
     seed: int | None = None,
     provider: str | None = None,
-    steps: int = DEFAULT_CLOUDFLARE_STEPS,
 ) -> GenerationResult:
-    """Generate an original image from a detailed prompt using Cloudflare Workers AI.
+    """Generate an original image using Google Gemini's native image model.
 
     Args:
         prompt: Detailed text prompt describing the artwork to render.
         style_name: Selected visual style name for metadata tracking.
-        width: Requested canvas width in pixels (passed to Hugging Face if selected).
-        height: Requested canvas height in pixels (passed to Hugging Face if selected).
-        seed: Optional integer seed for reproducible generations.
-        provider: Optional explicit provider name from
-            ``ProviderStatus.available_image_providers``.
-        steps: Diffusion steps for Cloudflare FLUX.1-schnell (1–8, default 4).
+        width: Target width used to resolve aspect ratio (and compact 512 resize).
+        height: Target height used to resolve aspect ratio (and compact 512 resize).
+        seed: Optional integer seed stored in generation metadata.
+        provider: Optional display label (always uses Google Gemini).
 
     Returns:
-        A :class:`GenerationResult` containing the Pillow image and metadata.
+        A :class:`GenerationResult` containing the decoded Pillow image and metadata.
 
     Raises:
-        ImageGenerationError: If credentials are missing, prompt is empty, or the API fails.
+        ImageGenerationError: If prompt is empty, ``GEMINI_API_KEY`` is missing,
+            or Gemini fails to return an image.
     """
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -338,50 +154,83 @@ def generate_image(
             "Please provide a prompt (or enhance your idea first) before generating."
         )
 
-    resolved_seed = int(seed) if seed is not None else random.randint(1, 9_999_999)
     status = get_provider_status()
-    chosen = provider or status.available_image_providers[0]
+    if not status.gemini_key:
+        raise ImageGenerationError(
+            "GEMINI_API_KEY is not configured. Add it to `.env` or "
+            "`.streamlit/secrets.toml` to generate images with Google Gemini."
+        )
+
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as exc:
+        raise ImageGenerationError(
+            "The `google-genai` package is not installed. Run: python -m pip install google-genai"
+        ) from exc
+
+    resolved_seed = int(seed) if seed is not None else random.randint(1, 9_999_999)
+    aspect_ratio = resolve_gemini_aspect_ratio(width, height)
+    candidate_models = GEMINI_IMAGE_FALLBACK_MODELS or (DEFAULT_GEMINI_IMAGE_MODEL,)
 
     started = time.perf_counter()
+    last_error: str | None = None
 
-    if chosen.startswith("Hugging Face"):
-        if not status.hf_token:
-            raise ImageGenerationError(
-                "HF_TOKEN is not configured. Add HF_TOKEN or switch to Cloudflare Workers AI."
-            )
-        image, model_used = _generate_with_huggingface(
-            clean_prompt, width, height, resolved_seed, status.hf_token
-        )
-    else:
-        chosen = "Cloudflare Workers AI (FLUX.1-schnell)"
-        if not status.cloudflare_configured:
-            missing = []
-            if not status.cloudflare_account_id:
-                missing.append("CLOUDFLARE_ACCOUNT_ID")
-            if not status.cloudflare_api_token:
-                missing.append("CLOUDFLARE_API_TOKEN")
-            raise ImageGenerationError(
-                f"Missing Cloudflare credentials: {', '.join(missing)}. "
-                "Add them to `.env` or `.streamlit/secrets.toml` to generate images "
-                "with Cloudflare Workers AI (FLUX.1-schnell)."
-            )
-        image, model_used = _generate_with_cloudflare(
-            prompt=clean_prompt,
-            seed=resolved_seed,
-            account_id=status.cloudflare_account_id,  # type: ignore[arg-type]
-            api_token=status.cloudflare_api_token,  # type: ignore[arg-type]
-            steps=steps,
-        )
+    try:
+        client = genai.Client(api_key=status.gemini_key)
+        for model_name in candidate_models:
+            try:
+                config = types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
+                )
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=clean_prompt,
+                    config=config,
+                )
+            except Exception as exc:
+                err_str = str(exc)
+                if "404" in err_str or "NOT_FOUND" in err_str.upper():
+                    last_error = _format_gemini_image_error(exc)
+                    continue
+                raise ImageGenerationError(_format_gemini_image_error(exc)) from exc
 
-    elapsed = time.perf_counter() - started
-    return GenerationResult(
-        image=image,
-        prompt_used=clean_prompt,
-        style_name=style_name,
-        width=image.width,
-        height=image.height,
-        seed=resolved_seed,
-        provider_used=chosen,
-        model_used=model_used,
-        elapsed_seconds=round(elapsed, 2),
+            raw_bytes = _extract_image_bytes(response)
+            if not raw_bytes:
+                feedback = _extract_text_feedback(response)
+                detail = f" Model message: {feedback}" if feedback else ""
+                raise ImageGenerationError(
+                    "Google Gemini did not return an image for this prompt."
+                    f"{detail} Please rephrase your prompt and try again."
+                )
+
+            try:
+                image = load_image_from_bytes(raw_bytes)
+            except ImageProcessingError as exc:
+                raise ImageGenerationError(str(exc)) from exc
+
+            # Match Compact Square (512) preset cleanly when requested.
+            if width == 512 and height == 512 and (image.width > 512 or image.height > 512):
+                image = image.resize((512, 512), Image.Resampling.LANCZOS)
+
+            elapsed = time.perf_counter() - started
+            return GenerationResult(
+                image=image,
+                prompt_used=clean_prompt,
+                style_name=style_name,
+                width=image.width,
+                height=image.height,
+                seed=resolved_seed,
+                provider_used="Google Gemini",
+                model_used=model_name,
+                elapsed_seconds=round(elapsed, 2),
+            )
+    except ImageGenerationError:
+        raise
+    except Exception as exc:
+        raise ImageGenerationError(_format_gemini_image_error(exc)) from exc
+
+    raise ImageGenerationError(
+        last_error or "No supported Google Gemini image model is available for this API key."
     )

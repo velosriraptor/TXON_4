@@ -1,8 +1,8 @@
 """Configuration and secure secret management for LUMORA AI.
 
-Reads API credentials from Streamlit Cloud secrets (``st.secrets``) first,
-then falls back to environment variables loaded from ``.env`` via python-dotenv.
-No API keys or tokens are hardcoded.
+Uses a single credential — ``GEMINI_API_KEY`` — read from Streamlit Cloud
+secrets (``st.secrets``) first, then falling back to environment variables
+loaded from ``.env`` via ``python-dotenv``. No API keys are hardcoded.
 """
 
 from __future__ import annotations
@@ -19,40 +19,36 @@ APP_TITLE = "LUMORA AI"
 APP_SUBTITLE = "Where imagination meets infinite horizons."
 APP_TAGLINE = "Where imagination meets infinite horizons."
 
-# Network timeout defaults (in seconds).
-TEXT_API_TIMEOUT = 35
-IMAGE_API_TIMEOUT = 90
-IMAGE_MAX_RETRIES = 2
+# Google Gemini models used exclusively for prompt enhancement and image generation.
+DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_TEXT_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
 
-# Default LLM prompt-enhancement endpoints (kept intact).
-POLLINATIONS_TEXT_URL = "https://text.pollinations.ai/openai"
-POLLINATIONS_TEXT_GET_URL = "https://text.pollinations.ai"
-POLLINATIONS_GATEWAY_CHAT_URL = "https://gen.pollinations.ai/v1/chat/completions"
+DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
+GEMINI_IMAGE_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+    "gemini-2.5-flash-image",
+)
 
-# Cloudflare Workers AI text-to-image endpoint.
-CLOUDFLARE_API_BASE_URL = "https://api.cloudflare.com/client/v4/accounts"
-
-# Optional third-party API endpoints.
-OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
-GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-HUGGINGFACE_ROUTER_URL = "https://router.huggingface.co/hf-inference/models"
-
-# Default model selections.
-DEFAULT_POLLINATIONS_TEXT_MODEL = "openai"
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-DEFAULT_CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
-DEFAULT_CLOUDFLARE_STEPS = 4
-DEFAULT_HF_IMAGE_MODEL = "black-forest-labs/FLUX.1-schnell"
-
-# Aspect ratio presets mapped to image dimensions (multiples of 16).
+# Aspect ratio presets mapped to preview dimensions (multiples of 16).
 ASPECT_RATIOS: dict[str, tuple[int, int, str]] = {
     "Square (1:1)": (1024, 1024, "Balanced studio canvas"),
     "Landscape (16:9)": (1280, 720, "Cinematic widescreen"),
     "Portrait (4:5)": (896, 1120, "Editorial vertical"),
     "Classic Photo (3:2)": (1152, 768, "Traditional framing"),
     "Compact Square (512)": (512, 512, "Fast draft preview"),
+}
+
+# Mapping from UI aspect-ratio labels to Gemini ImageConfig aspect_ratio strings.
+ASPECT_RATIO_API_MAP: dict[str, str] = {
+    "Square (1:1)": "1:1",
+    "Landscape (16:9)": "16:9",
+    "Portrait (4:5)": "4:5",
+    "Classic Photo (3:2)": "3:2",
+    "Compact Square (512)": "1:1",
 }
 
 DEFAULT_ASPECT_RATIO = "Square (1:1)"
@@ -94,52 +90,44 @@ def get_secret(key: str, default: str | None = None) -> str | None:
     return env_val if env_val else default
 
 
+def resolve_gemini_aspect_ratio(width: int, height: int) -> str:
+    """Resolve UI width/height dimensions to a supported Gemini aspect ratio string."""
+    for label, (w, h, _) in ASPECT_RATIOS.items():
+        if w == width and h == height:
+            return ASPECT_RATIO_API_MAP.get(label, "1:1")
+
+    ratio = width / height if height else 1.0
+    if ratio >= 1.65:
+        return "16:9"
+    if ratio >= 1.3:
+        return "3:2"
+    if ratio <= 0.85:
+        return "4:5"
+    return "1:1"
+
+
 @dataclass(frozen=True)
 class ProviderStatus:
-    """Resolved availability of LLM and image-generation providers."""
+    """Availability status for Google Gemini credentials."""
 
     gemini_key: str | None
-    openai_key: str | None
-    groq_key: str | None
-    pollinations_key: str | None
-    cloudflare_account_id: str | None
-    cloudflare_api_token: str | None
-    hf_token: str | None
 
     @property
-    def cloudflare_configured(self) -> bool:
-        """Return True when both Cloudflare account ID and API token are set."""
-        return bool(self.cloudflare_account_id and self.cloudflare_api_token)
+    def gemini_configured(self) -> bool:
+        """Return True when ``GEMINI_API_KEY`` is configured."""
+        return bool(self.gemini_key)
 
     @property
     def available_llm_providers(self) -> list[str]:
-        """List LLM providers ready to use, ordered by preference."""
-        providers: list[str] = ["Pollinations AI (Free)"]
-        if self.gemini_key:
-            providers.insert(0, "Google Gemini")
-        if self.openai_key:
-            providers.append("OpenAI")
-        if self.groq_key:
-            providers.append("Groq")
-        return providers
+        """Prompt enhancement engine (Google Gemini)."""
+        return ["Google Gemini"]
 
     @property
     def available_image_providers(self) -> list[str]:
-        """List text-to-image providers (Cloudflare Workers AI primary, no Pollinations)."""
-        providers: list[str] = ["Cloudflare Workers AI (FLUX.1-schnell)"]
-        if self.hf_token:
-            providers.append("Hugging Face (FLUX.1-schnell)")
-        return providers
+        """Image generation engine (native Google Gemini)."""
+        return [f"Google Gemini ({DEFAULT_GEMINI_IMAGE_MODEL})"]
 
 
 def get_provider_status() -> ProviderStatus:
-    """Inspect configured secrets/env vars without exposing secret values."""
-    return ProviderStatus(
-        gemini_key=get_secret("GEMINI_API_KEY") or get_secret("GOOGLE_API_KEY"),
-        openai_key=get_secret("OPENAI_API_KEY"),
-        groq_key=get_secret("GROQ_API_KEY"),
-        pollinations_key=get_secret("POLLINATIONS_API_KEY"),
-        cloudflare_account_id=get_secret("CLOUDFLARE_ACCOUNT_ID"),
-        cloudflare_api_token=get_secret("CLOUDFLARE_API_TOKEN"),
-        hf_token=get_secret("HF_TOKEN") or get_secret("HUGGINGFACE_API_KEY"),
-    )
+    """Inspect configured ``GEMINI_API_KEY`` without exposing its value."""
+    return ProviderStatus(gemini_key=get_secret("GEMINI_API_KEY"))
