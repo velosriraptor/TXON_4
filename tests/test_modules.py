@@ -1,4 +1,4 @@
-"""Unit tests for LUMORA AI core modules (Gemini prompt enhancer + HF Inference Providers)."""
+"""Unit tests for LUMORA AI core modules (Gemini prompt enhancer + Pollinations Free API Classic)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import pytest
 from config import ProviderStatus
 from modules.image_generator import (
     ImageGenerationError,
+    build_pollinations_url,
     generate_image,
-    parse_hf_error,
 )
 from modules.image_processor import (
     ImageProcessingError,
@@ -41,8 +41,8 @@ def _make_sample_bytes(mode: str = "RGB", fmt: str = "PNG", size: tuple[int, int
     return buf.getvalue()
 
 
-def _fake_status(gemini_key: str | None = "test-gemini-key", hf_token: str | None = "hf_test_token") -> ProviderStatus:
-    return ProviderStatus(gemini_key=gemini_key, hf_token=hf_token)
+def _fake_status(gemini_key: str | None = "test-gemini-key") -> ProviderStatus:
+    return ProviderStatus(gemini_key=gemini_key)
 
 
 def test_all_required_styles_present() -> None:
@@ -139,7 +139,7 @@ def test_data_uri_and_bundled_assets() -> None:
 
 
 def test_gemini_prompt_enhancer_success_and_missing_key() -> None:
-    with patch("modules.prompt_enhancer.get_provider_status", return_value=_fake_status(None, "hf_tok")):
+    with patch("modules.prompt_enhancer.get_provider_status", return_value=_fake_status(None)):
         with pytest.raises(PromptEnhancementError, match="GEMINI_API_KEY"):
             enhance_prompt("misty alpine lake", "Minimalist")
 
@@ -154,72 +154,55 @@ def test_gemini_prompt_enhancer_success_and_missing_key() -> None:
     assert result.model_used == "gemini-3.5-flash-lite"
 
 
-def test_hf_missing_token_raises_clear_error() -> None:
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_status("gem_key", None)):
-        with pytest.raises(ImageGenerationError, match="HF_TOKEN") as caught:
-            generate_image("snowy alpine ridge", "Cinematic")
-    assert caught.value.info is not None
-    assert caught.value.info.category == "auth"
-    assert caught.value.info.title == "HF_TOKEN Missing"
+def test_pollinations_exact_url_pattern() -> None:
+    url = build_pollinations_url("A serene alpine lake, morning mist & sun")
+    assert url == (
+        "https://image.pollinations.ai/prompt/"
+        "A%20serene%20alpine%20lake%2C%20morning%20mist%20%26%20sun"
+        "?width=768&height=768"
+    )
 
 
-def test_hf_image_generation_decodes_with_pillow_and_exports_png() -> None:
-    sample_img = Image.new("RGB", (640, 640), (140, 185, 225))
-    mock_client = MagicMock()
-    mock_client.text_to_image.return_value = sample_img
+def test_pollinations_validates_content_type_and_pillow_exports() -> None:
+    img_bytes = _make_sample_bytes("RGB", "JPEG", (768, 768))
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.headers = {"content-type": "image/jpeg"}
+    mock_resp.content = img_bytes
 
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
-        with patch("huggingface_hub.InferenceClient", return_value=mock_client) as mock_cls:
-            res = generate_image("snowy alpine ridge", "Cinematic", width=640, height=640, seed=42)
+    with patch("modules.image_generator.requests.get", return_value=mock_resp) as mock_get:
+        res = generate_image("snowy alpine ridge", "Cinematic")
 
-    mock_cls.assert_called_once()
-    assert mock_cls.call_args.kwargs["provider"] == "auto"
-    assert mock_cls.call_args.kwargs["api_key"] == "hf_test_token"
-    assert res.provider_used == "Hugging Face"
-    assert res.model_used == "black-forest-labs/FLUX.1-schnell"
-    assert res.width == 640 and res.height == 640
-
+    called_url = mock_get.call_args.args[0]
+    assert called_url == "https://image.pollinations.ai/prompt/snowy%20alpine%20ridge?width=768&height=768"
+    assert res.provider_used == "Pollinations Free API"
+    assert res.width == 768 and res.height == 768
     png_bytes, _, _ = image_to_bytes(res.image, fmt="PNG")
-    jpg_bytes, _, _ = image_to_bytes(res.image, fmt="JPEG", jpeg_quality=92)
     assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
-    assert jpg_bytes[:3] == b"\xff\xd8\xff"
+
+    # Reject non-image Content-Type.
+    bad_resp = MagicMock()
+    bad_resp.status_code = 200
+    bad_resp.headers = {"content-type": "text/html; charset=utf-8"}
+    bad_resp.content = b"<html>not an image</html>"
+    with patch("modules.image_generator.requests.get", return_value=bad_resp):
+        with pytest.raises(ImageGenerationError, match="non-image"):
+            generate_image("snowy alpine ridge", "Cinematic")
 
 
-def test_hf_error_classification_and_no_retry_on_402() -> None:
-    billing_info = parse_hf_error(Exception("402 Payment Required"), "black-forest-labs/FLUX.1-schnell")
-    assert billing_info.category == "billing"
-    assert billing_info.should_auto_retry is False
+def test_pollinations_http_402_handles_gracefully() -> None:
+    cooldown_resp = MagicMock()
+    cooldown_resp.status_code = 402
+    cooldown_resp.headers = {"content-type": "application/json"}
+    cooldown_resp.json.return_value = {
+        "error": {"message": "Free limit reached: 1 image every 45 seconds per network. Retry after 32s."}
+    }
+    with patch("modules.image_generator.requests.get", return_value=cooldown_resp):
+        with pytest.raises(ImageGenerationError, match="45 seconds") as caught:
+            generate_image("misty alpine peak", "Minimalist")
 
-    auth_info = parse_hf_error(Exception("401 Unauthorized"), "black-forest-labs/FLUX.1-schnell")
-    assert auth_info.category == "auth"
-
-    rl_info = parse_hf_error(Exception("429 Too Many Requests retry-after 45"), "black-forest-labs/FLUX.1-schnell")
-    assert rl_info.category == "rate_limit"
-    assert rl_info.retry_seconds == 45
-
-    unavail_info = parse_hf_error(Exception("410 Gone"), "black-forest-labs/FLUX.1-schnell")
-    assert unavail_info.category == "not_found"
-
-    # Confirm 402 does NOT cycle fallback models.
-    mock_client = MagicMock()
-    mock_client.text_to_image.side_effect = RuntimeError("402 Payment Required")
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
-        with patch("huggingface_hub.InferenceClient", return_value=mock_client):
-            with pytest.raises(ImageGenerationError) as caught:
-                generate_image("alpine dawn", "Minimalist")
-    assert mock_client.text_to_image.call_count == 1
-    assert caught.value.info is not None and caught.value.info.category == "billing"
-
-
-def test_hf_404_model_fallback_succeeds() -> None:
-    sample_img = Image.new("RGB", (512, 512), (100, 150, 210))
-    mock_client = MagicMock()
-    mock_client.text_to_image.side_effect = [
-        RuntimeError("404 Not Found"),
-        sample_img,
-    ]
-    with patch("modules.image_generator.get_provider_status", return_value=_fake_status()):
-        with patch("huggingface_hub.InferenceClient", return_value=mock_client):
-            res = generate_image("alpine ridge", "Watercolour", width=512, height=512)
-    assert res.model_used == "black-forest-labs/FLUX.1-dev"
-    assert mock_client.text_to_image.call_count == 2
+    assert caught.value.info is not None
+    assert caught.value.info.http_code == 402
+    assert caught.value.info.category == "rate_limit"
+    assert caught.value.info.retry_seconds == 32
+    assert caught.value.info.should_auto_retry is False

@@ -1,26 +1,30 @@
-"""Hugging Face Inference Providers image-generation module for LUMORA AI.
+"""Pollinations Free API Classic image-generation module for LUMORA AI.
 
-Uses ``huggingface_hub.InferenceClient(provider="auto", api_key=HF_TOKEN)``
-to generate original artwork from enhanced prompts — with zero Gemini
-image-generation calls. Validates and normalizes returned images with
-Pillow (PIL) for preview, PNG, and JPEG downloads.
+Generates images without requiring any API key, token, billing, or ``.env``
+value using the exact pattern:
+
+    https://image.pollinations.ai/prompt/{URL_ENCODED_ENHANCED_PROMPT}?width=768&height=768
+
+Downloads with ``requests``, checks that the HTTP ``Content-Type`` is an image,
+validates with Pillow (PIL), and handles HTTP 402 gracefully by informing the
+user that the free endpoint permits one image every 45 seconds.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from io import BytesIO
 import random
 import re
 import time
-from typing import Any
+from urllib.parse import quote
+import requests
 from PIL import Image
 
 from config import (
-    DEFAULT_HF_IMAGE_MODEL,
-    HF_IMAGE_FALLBACK_MODELS,
     IMAGE_REQUEST_TIMEOUT,
-    get_provider_status,
+    POLLINATIONS_IMAGE_BASE_URL,
+    POLLINATIONS_IMAGE_HEIGHT,
+    POLLINATIONS_IMAGE_WIDTH,
 )
 from modules.image_processor import ImageProcessingError, load_image_from_bytes
 
@@ -29,13 +33,12 @@ __all__ = [
     "ImageGenerationError",
     "QuotaErrorInfo",
     "QuotaViolation",
+    "build_pollinations_url",
     "generate_image",
-    "parse_hf_error",
 ]
 
-HF_TOKENS_URL = "https://huggingface.co/settings/tokens"
-HF_BILLING_URL = "https://huggingface.co/settings/billing"
-HF_INFERENCE_DOCS_URL = "https://huggingface.co/docs/inference-providers"
+POLLINATIONS_SITE_URL = "https://pollinations.ai"
+POLLINATIONS_COOLDOWN_SECONDS = 45
 
 
 @dataclass(frozen=True)
@@ -53,7 +56,7 @@ class QuotaViolation:
 class QuotaErrorInfo:
     """Structured error metadata rendered cleanly by ``render_quota_error_card``."""
 
-    category: str  # zero_quota | billing | rate_limit | auth | bad_request | unavailable | not_found | unknown
+    category: str  # rate_limit | unavailable | bad_request | unknown
     title: str
     summary: str
     guidance: str
@@ -64,12 +67,12 @@ class QuotaErrorInfo:
     retry_display: str | None = None
     should_auto_retry: bool = False
     violations: tuple[QuotaViolation, ...] = field(default_factory=tuple)
-    help_url: str = HF_INFERENCE_DOCS_URL
-    usage_url: str = HF_BILLING_URL
+    help_url: str = POLLINATIONS_SITE_URL
+    usage_url: str = POLLINATIONS_SITE_URL
 
 
 class ImageGenerationError(Exception):
-    """Raised when Hugging Face Inference Providers fails to generate an image."""
+    """Raised when Pollinations Free API Classic fails to return a valid image."""
 
     def __init__(self, message: str, info: QuotaErrorInfo | None = None) -> None:
         super().__init__(message)
@@ -91,202 +94,42 @@ class GenerationResult:
     elapsed_seconds: float
 
 
-def _extract_status_code(exc: Exception) -> int | None:
-    """Best-effort HTTP status code extraction from Hugging Face exceptions."""
-    response = getattr(exc, "response", None)
-    status_code = getattr(response, "status_code", None)
-    if isinstance(status_code, int):
-        return status_code
-    match = re.search(
-        r"\b(400|401|402|403|404|408|410|422|429|500|502|503|504)\b",
-        str(exc),
-    )
-    return int(match.group(1)) if match else None
-
-
-def _is_retryable_model_error(info: QuotaErrorInfo) -> bool:
-    """Return True when trying the next Hugging Face fallback model may succeed."""
-    return info.category in ("not_found", "unavailable")
-
-
-def parse_hf_error(exc: Exception, model_name: str) -> QuotaErrorInfo:
-    """Convert raw Hugging Face SDK exceptions into structured user-friendly diagnostics."""
-    http_code = _extract_status_code(exc)
-    raw_msg = str(exc).strip()
-    lower = raw_msg.lower()
-
-    if http_code in (401, 403) or "unauthorized" in lower or "forbidden" in lower:
-        return QuotaErrorInfo(
-            category="auth",
-            title="Hugging Face Token Rejected",
-            summary=(
-                f"Authentication failed for `{model_name}` (HTTP {http_code or 401}). "
-                "Verify your `HF_TOKEN` and confirm it has **Make calls to Inference Providers** permission."
-            ),
-            guidance=(
-                "Create or update a fine-grained token at Hugging Face Settings → Access Tokens "
-                "and set `HF_TOKEN` in `.env` or Streamlit Cloud → App Settings → Secrets."
-            ),
-            model=model_name,
-            http_code=http_code or 401,
-            status="UNAUTHORIZED",
-            help_url=HF_TOKENS_URL,
-            usage_url=HF_TOKENS_URL,
-        )
-
-    if http_code == 402 or "payment required" in lower or "credit" in lower or "quota" in lower:
-        return QuotaErrorInfo(
-            category="billing",
-            title="Inference Providers Credits Exhausted",
-            summary=(
-                f"Hugging Face Inference Providers returned HTTP {http_code or 402} (Payment Required) "
-                f"for `{model_name}`. Your monthly included credits or provider balance appear exhausted."
-            ),
-            guidance=(
-                "Check your balance or add Inference credits under Hugging Face Settings → Billing. "
-                "Your enhanced prompt has been preserved, and AI Prompt Enhancement remains available."
-            ),
-            model=model_name,
-            http_code=http_code or 402,
-            status="PAYMENT_REQUIRED",
-            should_auto_retry=False,
-            violations=(
-                QuotaViolation(
-                    metric="huggingface_inference_credits",
-                    quota_id="InferenceProvidersCredits",
-                    limit=0,
-                    model=model_name,
-                ),
-            ),
-            help_url=HF_INFERENCE_DOCS_URL,
-            usage_url=HF_BILLING_URL,
-        )
-
-    if http_code == 429 or "rate limit" in lower or "too many requests" in lower:
-        retry_secs = 30
-        m_retry = re.search(r"retry[- ]?(?:after|in)\s+(\d+)", raw_msg, re.IGNORECASE)
-        if m_retry:
-            retry_secs = max(5, int(m_retry.group(1)))
-        return QuotaErrorInfo(
-            category="rate_limit",
-            title="Temporary Rate Limit",
-            summary=(
-                f"Hugging Face Inference Providers rate limit reached for `{model_name}` (HTTP 429). "
-                f"Please wait {retry_secs}s before retrying."
-            ),
-            guidance=(
-                "Your enhanced prompt is preserved. Wait for the countdown to finish, "
-                "then click Generate Artwork again."
-            ),
-            model=model_name,
-            http_code=429,
-            status="TOO_MANY_REQUESTS",
-            retry_seconds=retry_secs,
-            retry_display=f"{retry_secs}s",
-            should_auto_retry=False,
-            help_url=HF_INFERENCE_DOCS_URL,
-            usage_url=HF_BILLING_URL,
-        )
-
-    if (
-        http_code in (404, 410, 422)
-        or "not found" in lower
-        or "not supported" in lower
-        or "no provider" in lower
-        or "gone" in lower
-    ):
-        return QuotaErrorInfo(
-            category="not_found",
-            title="Model or Provider Unavailable",
-            summary=(
-                f"Hugging Face model `{model_name}` or a text-to-image provider for it "
-                f"is currently unavailable (HTTP {http_code or 404})."
-            ),
-            guidance="Please retry shortly or check available Inference Providers on Hugging Face.",
-            model=model_name,
-            http_code=http_code or 404,
-            status="UNAVAILABLE",
-            help_url=HF_INFERENCE_DOCS_URL,
-            usage_url=HF_BILLING_URL,
-        )
-
-    if http_code in (500, 502, 503, 504) or "loading" in lower or "warm" in lower:
-        return QuotaErrorInfo(
-            category="unavailable",
-            title="Provider Temporarily Busy",
-            summary=(
-                f"The Hugging Face Inference Provider for `{model_name}` is temporarily busy "
-                f"or warming up (HTTP {http_code or 503})."
-            ),
-            guidance="Wait a few seconds and try generating again. Your enhanced prompt is saved.",
-            model=model_name,
-            http_code=http_code or 503,
-            status="SERVICE_UNAVAILABLE",
-            retry_seconds=15,
-            retry_display="15s",
-            should_auto_retry=False,
-            help_url=HF_INFERENCE_DOCS_URL,
-            usage_url=HF_BILLING_URL,
-        )
-
-    if "timeout" in lower or "timed out" in lower or http_code == 408:
-        return QuotaErrorInfo(
-            category="unavailable",
-            title="Generation Timed Out",
-            summary=(
-                f"Hugging Face took too long to respond for `{model_name}`. "
-                "The provider may be under heavy load."
-            ),
-            guidance="Try again or pick Compact Square (512). Your enhanced prompt is preserved.",
-            model=model_name,
-            http_code=408,
-            status="TIMEOUT",
-            help_url=HF_INFERENCE_DOCS_URL,
-            usage_url=HF_BILLING_URL,
-        )
-
-    return QuotaErrorInfo(
-        category="unknown",
-        title="Image Generation Error",
-        summary=f"Hugging Face could not generate this image with `{model_name}`: {raw_msg[:220]}",
-        guidance="Your enhanced prompt has been preserved. Please try again in a moment.",
-        model=model_name,
-        http_code=http_code,
-        help_url=HF_INFERENCE_DOCS_URL,
-        usage_url=HF_BILLING_URL,
+def build_pollinations_url(prompt: str) -> str:
+    """Build the exact Pollinations Free API Classic URL for an enhanced prompt."""
+    encoded_prompt = quote(prompt.strip(), safe="")
+    return (
+        f"{POLLINATIONS_IMAGE_BASE_URL}/{encoded_prompt}"
+        f"?width={POLLINATIONS_IMAGE_WIDTH}&height={POLLINATIONS_IMAGE_HEIGHT}"
     )
 
 
-def _normalize_hf_image(raw_result: Any) -> Image.Image:
-    """Validate a Hugging Face text_to_image response and return a normalized PIL Image."""
-    if raw_result is None:
-        raise ImageGenerationError("Hugging Face returned an empty image response.")
+def _extract_retry_seconds(response: requests.Response, default: int = POLLINATIONS_COOLDOWN_SECONDS) -> int:
+    """Parse an explicit retry countdown from Pollinations' JSON body if provided."""
+    try:
+        data = response.json()
+    except ValueError:
+        return default
 
-    if isinstance(raw_result, Image.Image):
-        buf = BytesIO()
-        raw_result.save(buf, format="PNG")
-        return load_image_from_bytes(buf.getvalue())
-
-    if isinstance(raw_result, (bytes, bytearray)):
-        return load_image_from_bytes(bytes(raw_result))
-
-    raise ImageGenerationError(
-        f"Unexpected image payload type from Hugging Face: {type(raw_result).__name__}."
-    )
+    if isinstance(data, dict):
+        err = data.get("error")
+        msg = str(err.get("message") if isinstance(err, dict) else (err or data.get("message") or ""))
+        match = re.search(r"retry\s+after\s+(\d+)\s*s", msg, re.IGNORECASE)
+        if match:
+            return max(1, int(match.group(1)))
+    return default
 
 
 def generate_image(
     prompt: str,
     style_name: str,
-    width: int = 1024,
-    height: int = 1024,
+    width: int = POLLINATIONS_IMAGE_WIDTH,
+    height: int = POLLINATIONS_IMAGE_HEIGHT,
     seed: int | None = None,
     provider: str | None = None,
 ) -> GenerationResult:
-    """Generate an original image using Hugging Face Inference Providers.
+    """Generate an original image using Pollinations Free API Classic.
 
-    Requires ``HF_TOKEN`` in environment variables (``.env``) or Streamlit secrets.
-    Never falls back to Gemini image generation.
+    No API key, token, billing, or ``.env`` value is required.
     """
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -294,85 +137,115 @@ def generate_image(
             "Please provide a prompt (or enhance your idea first) before generating."
         )
 
-    status = get_provider_status()
-    if not status.hf_token:
+    resolved_seed = int(seed) if seed is not None else random.randint(1, 9_999_999)
+    url = build_pollinations_url(clean_prompt)
+    started = time.perf_counter()
+
+    try:
+        response = requests.get(url, timeout=IMAGE_REQUEST_TIMEOUT)
+    except requests.Timeout as exc:
         info = QuotaErrorInfo(
-            category="auth",
-            title="HF_TOKEN Missing",
+            category="unavailable",
+            title="Image Generation Timed Out",
+            summary="Pollinations Free API Classic took too long to respond.",
+            guidance="Please wait a moment and click Generate Artwork again. Your enhanced prompt is preserved.",
+            model="pollinations-classic",
+            http_code=408,
+            status="TIMEOUT",
+        )
+        raise ImageGenerationError(info.summary, info=info) from exc
+    except requests.RequestException as exc:
+        info = QuotaErrorInfo(
+            category="unavailable",
+            title="Network Error",
+            summary=f"Could not reach Pollinations Free API Classic: {exc}",
+            guidance="Check your internet connection and try again. Your enhanced prompt is preserved.",
+            model="pollinations-classic",
+            status="NETWORK_ERROR",
+        )
+        raise ImageGenerationError(info.summary, info=info) from exc
+
+    if response.status_code == 402:
+        wait_secs = _extract_retry_seconds(response, default=POLLINATIONS_COOLDOWN_SECONDS)
+        info = QuotaErrorInfo(
+            category="rate_limit",
+            title="Free Tier Cooldown Active (HTTP 402)",
             summary=(
-                "No `HF_TOKEN` environment variable or Streamlit secret was found. "
-                "Image generation requires a Hugging Face access token with Inference Providers permission."
+                "The free Pollinations endpoint permits one image every 45 seconds per network. "
+                f"Please wait {wait_secs}s before retrying."
             ),
             guidance=(
-                "Add `HF_TOKEN=hf_your_token_here` to `.env` locally or to "
-                "Streamlit Community Cloud → App Settings → Secrets, then reload the app."
+                "Your enhanced prompt has been preserved. Wait for the countdown to finish, "
+                "then click Generate Artwork again — no API key or billing is required."
             ),
-            model=DEFAULT_HF_IMAGE_MODEL,
-            help_url=HF_TOKENS_URL,
-            usage_url=HF_TOKENS_URL,
+            model="pollinations-classic",
+            http_code=402,
+            status="FREE_LIMIT",
+            retry_seconds=wait_secs,
+            retry_display=f"{wait_secs}s",
+            should_auto_retry=False,
+        )
+        raise ImageGenerationError(info.summary, info=info)
+
+    if response.status_code == 429:
+        wait_secs = _extract_retry_seconds(response, default=POLLINATIONS_COOLDOWN_SECONDS)
+        info = QuotaErrorInfo(
+            category="rate_limit",
+            title="Rate Limit Reached (HTTP 429)",
+            summary=(
+                "The free Pollinations endpoint permits one image every 45 seconds per network. "
+                f"Please wait {wait_secs}s before retrying."
+            ),
+            guidance="Your enhanced prompt has been preserved. Wait briefly and try again.",
+            model="pollinations-classic",
+            http_code=429,
+            status="TOO_MANY_REQUESTS",
+            retry_seconds=wait_secs,
+            retry_display=f"{wait_secs}s",
+            should_auto_retry=False,
+        )
+        raise ImageGenerationError(info.summary, info=info)
+
+    if response.status_code >= 400:
+        info = QuotaErrorInfo(
+            category="unavailable" if response.status_code >= 500 else "bad_request",
+            title="Image Generation Unavailable",
+            summary=f"Pollinations Free API Classic returned HTTP {response.status_code}.",
+            guidance="Please wait a moment or adjust your prompt and retry. Your enhanced prompt is saved.",
+            model="pollinations-classic",
+            http_code=response.status_code,
+        )
+        raise ImageGenerationError(info.summary, info=info)
+
+    content_type = response.headers.get("content-type", "").lower()
+    if not content_type.startswith("image/"):
+        info = QuotaErrorInfo(
+            category="bad_request",
+            title="Non-Image Response Received",
+            summary=(
+                "Pollinations Free API Classic returned a non-image response "
+                f"(Content-Type: {content_type or 'unknown'})."
+            ),
+            guidance="Please wait a moment and try generating again. Your enhanced prompt is preserved.",
+            model="pollinations-classic",
+            http_code=response.status_code,
         )
         raise ImageGenerationError(info.summary, info=info)
 
     try:
-        from huggingface_hub import InferenceClient
-    except ImportError as exc:
-        raise ImageGenerationError(
-            "The `huggingface_hub` package is not installed. Run: python -m pip install huggingface_hub"
-        ) from exc
+        image = load_image_from_bytes(response.content)
+    except ImageProcessingError as exc:
+        raise ImageGenerationError(str(exc)) from exc
 
-    resolved_seed = int(seed) if seed is not None else random.randint(1, 9_999_999)
-    candidate_models = HF_IMAGE_FALLBACK_MODELS or (DEFAULT_HF_IMAGE_MODEL,)
-    started = time.perf_counter()
-    last_info: QuotaErrorInfo | None = None
-
-    client = InferenceClient(
-        provider="auto",
-        api_key=status.hf_token,
-        timeout=IMAGE_REQUEST_TIMEOUT,
+    elapsed = time.perf_counter() - started
+    return GenerationResult(
+        image=image,
+        prompt_used=clean_prompt,
+        style_name=style_name,
+        width=image.width,
+        height=image.height,
+        seed=resolved_seed,
+        provider_used="Pollinations Free API",
+        model_used="classic",
+        elapsed_seconds=round(elapsed, 2),
     )
-
-    for model_name in candidate_models:
-        try:
-            raw_image = client.text_to_image(
-                prompt=clean_prompt,
-                model=model_name,
-                width=width,
-                height=height,
-                seed=resolved_seed,
-            )
-            image = _normalize_hf_image(raw_image)
-        except ImageGenerationError:
-            raise
-        except ImageProcessingError as exc:
-            raise ImageGenerationError(str(exc)) from exc
-        except Exception as exc:
-            info = parse_hf_error(exc, model_name=model_name)
-            if _is_retryable_model_error(info):
-                last_info = info
-                continue
-            # Do NOT retry auth, billing/credit, or rate-limit errors across models.
-            raise ImageGenerationError(info.summary, info=info) from exc
-
-        elapsed = time.perf_counter() - started
-        return GenerationResult(
-            image=image,
-            prompt_used=clean_prompt,
-            style_name=style_name,
-            width=image.width,
-            height=image.height,
-            seed=resolved_seed,
-            provider_used="Hugging Face",
-            model_used=model_name,
-            elapsed_seconds=round(elapsed, 2),
-        )
-
-    final_info = last_info or QuotaErrorInfo(
-        category="not_found",
-        title="Model Unavailable",
-        summary="No Hugging Face text-to-image model/provider is currently available.",
-        guidance="Check Inference Providers status on Hugging Face and try again shortly.",
-        model=DEFAULT_HF_IMAGE_MODEL,
-        help_url=HF_INFERENCE_DOCS_URL,
-        usage_url=HF_BILLING_URL,
-    )
-    raise ImageGenerationError(final_info.summary, info=final_info)

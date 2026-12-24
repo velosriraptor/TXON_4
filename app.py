@@ -231,7 +231,7 @@ def render_creative_settings_panel() -> None:
                 options=[1, 2],
                 index=[1, 2].index(int(st.session_state.num_images)),
                 key="ctrl_num_images",
-                help="Sequential renders using Hugging Face Inference Providers (FLUX.1-schnell).",
+                help="Free Pollinations allows 1 image every 45 seconds per network (no API key required).",
             )
         )
     with c3:
@@ -288,8 +288,7 @@ def render_creative_settings_panel() -> None:
             )
         st.caption(
             "Prompt enhancement uses **Google Gemini** (`GEMINI_API_KEY`). "
-            "Image generation uses **Hugging Face Inference Providers** (`HF_TOKEN`). "
-            "Set both in `.env` or Streamlit Cloud Secrets."
+            "Image generation uses **Pollinations Free API Classic** (no API key, token, or billing required)."
         )
 
 
@@ -725,8 +724,7 @@ def main() -> None:
     llm_provider, image_provider, width, height, seed_value, jpeg_quality, num_images = (
         resolve_settings()
     )
-    hf_ready = get_provider_status().hf_configured
-    access_mode = "HF FLUX" if hf_ready else "Setup"
+    access_mode = "Free"
 
     # 1. Complete, immersive full-screen Alpine mountain front page.
     render_hero(active_mode=access_mode, hero_data_uri=get_hero_uri())

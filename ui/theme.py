@@ -1612,8 +1612,8 @@ def render_active_summary(
 ) -> None:
     """Show the currently selected style and key settings beside Generate."""
     short_engine = (
-        "HF FLUX.1"
-        if "hugging face" in image_provider.lower()
+        "Pollinations Classic"
+        if "pollinations" in image_provider.lower()
         else image_provider
     )
     count_label = "1 image" if num_images == 1 else f"{num_images} images"
@@ -1806,13 +1806,13 @@ def render_quota_error_card(info: object, remaining_seconds: int | None = None) 
     title = str(getattr(info, "title", "Image Generation Error"))
     summary = str(getattr(info, "summary", "Could not generate image."))
     guidance = str(getattr(info, "guidance", "Your enhanced prompt has been preserved."))
-    model = str(getattr(info, "model", "black-forest-labs/FLUX.1-schnell"))
+    model = str(getattr(info, "model", "pollinations-classic"))
     http_code = getattr(info, "http_code", None)
     status = getattr(info, "status", None)
     retry_display = getattr(info, "retry_display", None)
     violations = getattr(info, "violations", ()) or ()
-    usage_url = str(getattr(info, "usage_url", "https://huggingface.co/settings/billing"))
-    help_url = str(getattr(info, "help_url", "https://huggingface.co/docs/inference-providers"))
+    usage_url = str(getattr(info, "usage_url", "https://pollinations.ai"))
+    help_url = str(getattr(info, "help_url", "https://pollinations.ai"))
 
     badge_labels = {
         "zero_quota": "ZERO QUOTA",
@@ -1882,8 +1882,7 @@ def render_quota_error_card(info: object, remaining_seconds: int | None = None) 
             {metrics_html}
             <div class="quota-guidance">{html.escape(guidance)}</div>
             <div class="quota-links">
-                <a class="quota-link-pill" href="{html.escape(usage_url)}" target="_blank" rel="noopener noreferrer">Billing &amp; Usage ↗</a>
-                <a class="quota-link-pill" href="{html.escape(help_url)}" target="_blank" rel="noopener noreferrer">Provider Docs ↗</a>
+                <a class="quota-link-pill" href="{html.escape(help_url)}" target="_blank" rel="noopener noreferrer">Pollinations Info ↗</a>
             </div>
         </div>
         """

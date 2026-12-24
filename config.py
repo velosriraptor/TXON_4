@@ -5,7 +5,7 @@ falls back to environment variables loaded from ``.env`` via ``python-dotenv``.
 No API keys or tokens are hardcoded.
 
 - Prompt Enhancement: Google Gemini (``GEMINI_API_KEY``) via ``google-genai``
-- Image Generation: Hugging Face Inference Providers (``HF_TOKEN``) via ``huggingface_hub``
+- Image Generation: Pollinations Free API Classic (no API key or token required)
 """
 
 from __future__ import annotations
@@ -29,16 +29,13 @@ GEMINI_TEXT_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.1-flash-lite",
 )
 
-# Hugging Face Inference Providers models used for text-to-image generation.
-DEFAULT_HF_IMAGE_MODEL = "black-forest-labs/FLUX.1-schnell"
-HF_IMAGE_FALLBACK_MODELS: tuple[str, ...] = (
-    "black-forest-labs/FLUX.1-schnell",
-    "black-forest-labs/FLUX.1-dev",
-    "stabilityai/stable-diffusion-xl-base-1.0",
-)
+# Pollinations Free API Classic text-to-image settings (no API key required).
+POLLINATIONS_IMAGE_BASE_URL = "https://image.pollinations.ai/prompt"
+POLLINATIONS_IMAGE_WIDTH = 768
+POLLINATIONS_IMAGE_HEIGHT = 768
 IMAGE_REQUEST_TIMEOUT = 90
 
-# Aspect ratio presets mapped to preview & generation dimensions (multiples of 16).
+# Aspect ratio presets kept for the existing UI selector.
 ASPECT_RATIOS: dict[str, tuple[int, int, str]] = {
     "Square (1:1)": (1024, 1024, "Balanced studio canvas"),
     "Landscape (16:9)": (1280, 720, "Cinematic widescreen"),
@@ -88,20 +85,14 @@ def get_secret(key: str, default: str | None = None) -> str | None:
 
 @dataclass(frozen=True)
 class ProviderStatus:
-    """Availability status for prompt-enhancement and image-generation credentials."""
+    """Availability status for prompt-enhancement and image-generation engines."""
 
     gemini_key: str | None
-    hf_token: str | None
 
     @property
     def gemini_configured(self) -> bool:
         """Return True when ``GEMINI_API_KEY`` is configured for prompt enhancement."""
         return bool(self.gemini_key)
-
-    @property
-    def hf_configured(self) -> bool:
-        """Return True when ``HF_TOKEN`` is configured for image generation."""
-        return bool(self.hf_token)
 
     @property
     def available_llm_providers(self) -> list[str]:
@@ -110,13 +101,10 @@ class ProviderStatus:
 
     @property
     def available_image_providers(self) -> list[str]:
-        """Image generation engine (Hugging Face Inference Providers)."""
-        return ["Hugging Face (FLUX.1-schnell)"]
+        """Image generation engine (Pollinations Free API Classic, no key required)."""
+        return ["Pollinations Free API Classic"]
 
 
 def get_provider_status() -> ProviderStatus:
     """Inspect configured secrets/env vars without exposing their values."""
-    return ProviderStatus(
-        gemini_key=get_secret("GEMINI_API_KEY"),
-        hf_token=get_secret("HF_TOKEN"),
-    )
+    return ProviderStatus(gemini_key=get_secret("GEMINI_API_KEY"))
